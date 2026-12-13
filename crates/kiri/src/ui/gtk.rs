@@ -14,8 +14,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::io;
-use std::sync::mpsc;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 use gtk::glib;
@@ -47,6 +52,114 @@ thread_local! {
     /// Set once the local HTML view finishes loading or posts its first bridge
     /// message; left false when `WebKitWebProcess` stalls in fontconfig (#1078).
     static INITIAL_LOAD_DONE: Cell<bool> = const { Cell::new(false) };
+    /// Keeps the single-instance Unix socket open for the lifetime of the window
+    /// process so a second launch activates this window instead of spawning a
+    /// duplicate tray icon (#1323).
+    static INSTANCE: RefCell<Option<SingleInstance>> = const { RefCell::new(None) };
+}
+
+/// Guards a single Linux `kiri-window` instance via a per-user Unix socket.
+struct SingleInstance {
+    path: PathBuf,
+    stopped: Arc<AtomicBool>,
+}
+
+impl SingleInstance {
+    /// Signals an already-running window on `path` and returns `Ok(None)`, or
+    /// binds `path` (cleaning up a stale socket after a crash) and listens for
+    /// future activations, returning `Ok(Some(guard))`.
+    fn acquire(path: PathBuf, view: Option<&str>, on_activate: impl Fn(Option<String>) + Send + 'static) -> io::Result<Option<Self>> {
+        if try_signal_existing(&path, view) {
+            return Ok(None);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = match UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                // Either another instance raced us to bind, or a dead process
+                // left a stale socket behind. Try signaling first; only unlink
+                // if nobody is listening.
+                if try_signal_existing(&path, view) {
+                    return Ok(None);
+                }
+                let _ = std::fs::remove_file(&path);
+                match UnixListener::bind(&path) {
+                    Ok(l) => l,
+                    Err(e2) if e2.kind() == io::ErrorKind::AddrInUse && try_signal_existing(&path, view) => {
+                        return Ok(None);
+                    }
+                    Err(e2) => return Err(e2),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stopped);
+        std::thread::Builder::new().name("kiri-ui-instance".into()).spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut line = String::new();
+                if BufReader::new(stream.take(256)).read_line(&mut line).is_ok()
+                    && let Some(req_view) = parse_activate_command(&line)
+                {
+                    on_activate(req_view);
+                }
+            }
+        })?;
+        Ok(Some(Self { path, stopped }))
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.path);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn instance_socket_path() -> io::Result<PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join("kiri-ui.sock"));
+    }
+    Ok(crate::daemon::state_dir()?.join("ui.sock"))
+}
+
+fn format_activate_command(view: Option<&str>) -> String {
+    match view.map(str::trim).filter(|v| !v.is_empty() && !v.contains(['\n', '\r'])) {
+        Some(v) => format!("show:{v}\n"),
+        None => "show\n".to_string(),
+    }
+}
+
+fn parse_activate_command(line: &str) -> Option<Option<String>> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed == "show" {
+        Some(None)
+    } else if let Some(view) = trimmed.strip_prefix("show:") {
+        let view = view.trim();
+        Some((!view.is_empty()).then(|| view.to_string()))
+    } else {
+        None
+    }
+}
+
+fn try_signal_existing(path: &Path, view: Option<&str>) -> bool {
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let cmd = format_activate_command(view);
+    stream.write_all(cmd.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
 /// Before the page's own scripts: which system this is.
@@ -57,6 +170,23 @@ pub(super) const ICON_PNG: &[u8] = include_bytes!("../../../../brand/icon/png/ki
 /// `autostart` starts the engine as soon as the page has loaded; `view` picks
 /// the sidebar section to open on.
 pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
+    let instance = match instance_socket_path().and_then(|path| {
+        SingleInstance::acquire(path, view.as_deref(), |req_view| {
+            show();
+            if let Some(v) = req_view {
+                super::emit(serde_json::json!({ "type": "view", "view": v }).to_string());
+            }
+        })
+    }) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            crate::diag::warn!("single-instance socket unavailable; continuing", error = e);
+            None
+        }
+    };
+    INSTANCE.with(|slot| *slot.borrow_mut() = instance);
+
     // The desktop file's name, before GTK starts: on Wayland it's the window's
     // app id, which is how the dock finds Kiri's launcher and icon.
     glib::set_prgname(Some("kiri"));
@@ -109,6 +239,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
         });
     }
     gtk::main();
+    INSTANCE.with(|slot| slot.borrow_mut().take());
     let _ = engine.join();
     Ok(())
 }
@@ -118,6 +249,9 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
 /// bypass stamp, spawns a clean `kiri-window` with `XDG_CACHE_HOME` isolated to
 /// `~/.kiri/cache/ui`, and tears down this stalled window cleanly.
 fn recover_from_fontconfig_stall(scan: &crate::fontconfig::CacheScan) {
+    // Release the single-instance socket before spawning the replacement
+    // window so the new process binds it instead of signaling this dying one.
+    INSTANCE.with(|slot| slot.borrow_mut().take());
     if let Err(e) = crate::fontconfig::record_bypass_and_spawn(scan) {
         crate::diag::warn!("failed to restart window with isolated fontconfig cache", error = e);
         return;
@@ -679,5 +813,71 @@ mod tests {
         assert_eq!(super::termination_reason_name(WebProcessTerminationReason::Crashed), "crashed");
         assert_eq!(super::termination_reason_name(WebProcessTerminationReason::ExceededMemoryLimit), "exceeded_memory_limit");
         assert_eq!(super::termination_reason_name(WebProcessTerminationReason::TerminatedByApi), "terminated_by_api");
+    }
+
+    fn temp_sock_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("kiri-ui-test-{name}-{}.sock", std::process::id()))
+    }
+
+    #[test]
+    fn single_instance_signals_existing_and_prevents_second_listener() {
+        let path = temp_sock_path("signal");
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = super::SingleInstance::acquire(path.clone(), None, move |v| {
+            let _ = tx.send(v);
+        })
+        .expect("first acquire")
+        .expect("first process should own instance");
+
+        // Second launch with no view signals the first and exits without taking ownership.
+        let second = super::SingleInstance::acquire(path.clone(), None, |_| unreachable!("second should not listen")).expect("second acquire");
+        assert!(second.is_none());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).expect("show signal"), None);
+
+        // Second launch with a view forwards the requested view name.
+        let third = super::SingleInstance::acquire(path.clone(), Some("settings"), |_| unreachable!("third should not listen")).expect("third acquire");
+        assert!(third.is_none());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).expect("view signal"),
+            Some("settings".to_string())
+        );
+
+        drop(first);
+        assert!(!path.exists(), "socket should be removed on drop");
+    }
+
+    #[test]
+    fn single_instance_recovers_stale_socket() {
+        let path = temp_sock_path("stale");
+        let _ = std::fs::remove_file(&path);
+        // Create a socket file and drop the listener so nothing accepts on it.
+        let stale = std::os::unix::net::UnixListener::bind(&path).expect("bind stale");
+        drop(stale);
+        assert!(path.exists());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = super::SingleInstance::acquire(path.clone(), None, move |v| {
+            let _ = tx.send(v);
+        })
+        .expect("recover stale")
+        .expect("should recover stale socket and bind");
+
+        let second = super::SingleInstance::acquire(path.clone(), None, |_| {}).expect("signal recovered");
+        assert!(second.is_none());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).expect("signal"), None);
+        drop(guard);
+    }
+
+    #[test]
+    fn single_instance_drop_cleans_up_socket_for_next_launch() {
+        let path = temp_sock_path("reacquire");
+        let _ = std::fs::remove_file(&path);
+        let first = super::SingleInstance::acquire(path.clone(), None, |_| {}).expect("first").expect("own first");
+        drop(first);
+
+        let next = super::SingleInstance::acquire(path.clone(), None, |_| {}).expect("next");
+        assert!(next.is_some(), "next launch after clean exit should acquire ownership");
+        drop(next);
     }
 }
