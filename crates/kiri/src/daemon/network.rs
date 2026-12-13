@@ -1203,11 +1203,31 @@ impl Network {
     }
 }
 
+/// Whether Linux host-interface and Docker subnet collision avoidance is
+/// active (#489, #1203). Enabled by default; can be disabled via
+/// `KIRI_NETWORK_COLLISION_AVOIDANCE=0|false` or
+/// `"network-collision-avoidance": false` in `~/.kiri/daemon.json`.
+#[cfg(target_os = "linux")]
+fn collision_avoidance_enabled() -> bool {
+    if let Ok(v) = std::env::var("KIRI_NETWORK_COLLISION_AVOIDANCE") {
+        if v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    super::daemon_json::network_collision_avoidance()
+}
+
 /// The host's own networks: its on-link routes plus the subnets its
 /// interfaces have addresses on, outside Kiri's bridges. Only a Linux host
 /// shares its routing table and interfaces with Kiri.
 #[cfg(target_os = "linux")]
 fn host_networks() -> Vec<HostNet> {
+    if !collision_avoidance_enabled() {
+        return Vec::new();
+    }
     let mut out = on_link_routes(&std::fs::read_to_string("/proc/net/route").unwrap_or_default());
     out.extend(host_addrs());
     out.extend(docker_saved());
@@ -1342,6 +1362,9 @@ fn interface_networks(entries: Vec<(String, [u8; 4], [u8; 4])>) -> Vec<HostNet> 
 /// table with Kiri.
 #[cfg(target_os = "linux")]
 fn host_routes6() -> Vec<([u8; 16], u8)> {
+    if !collision_avoidance_enabled() {
+        return Vec::new();
+    }
     let text = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     text.lines()
         .filter_map(|l| {
@@ -2117,6 +2140,22 @@ mod tests {
         assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
         n.remove("int-net").unwrap();
         assert!(n.internal_subnets().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collision_avoidance_opt_out_allows_host_overlapping_user_subnet() {
+        let (mut n, dir) = nets();
+        let ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.200.0.0/24"}]})).unwrap();
+        n.create("iot", Settings { ipam, ..Default::default() }).unwrap();
+        let host = vec![HostNet::new("eth0", [10, 200, 0, 5], mask4(24))];
+
+        // With collision avoidance active (non-empty host list), settle refuses the overlapping user subnet.
+        assert!(n.settle_with("iot", &host).is_err());
+        // With collision avoidance opted out (empty host list), settle allows it and default bridge picks 172.17.0.0/16.
+        assert!(n.settle_with("iot", &[]).is_ok());
+        assert_eq!(default_bridge_subnet(&[], &[]).unwrap(), ([172, 17, 0, 0], 16));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

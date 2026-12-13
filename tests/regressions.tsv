@@ -813,3 +813,4 @@ crates/kiri-init/src/linux/container.rs::an_exec_into_a_frozen_container_is_not_
 exec-frozen-no-stall	#1122	an exec entering a container as docker pause or commit froze it made execs in every other container wait up to 2 s
 inotify-instances	#1454	containers in the VM shared the kernel's 128 inotify instances a user, so parallel .NET test hosts failed with "the configured user limit (128) on the number of inotify instances has been reached"
 inotify-watches	#1454	containers in the VM shared an inotify watch limit set by its memory (64,793 with 8 GB), which many containers watching many files went over
+crates/kiri/src/daemon/daemon_json.rs::network_collision_avoidance_is_parsed_and_preserved	#1203	network collision avoidance could not be opted out of via daemon.json for setups that intentionally share a host interface subnet
