@@ -561,7 +561,12 @@ enum NoEnvResolution {
 /// a named pipe.
 fn no_env_resolution_mode(cli: Cli) -> NoEnvResolution {
     static MODE: LazyLock<Mutex<HashMap<usize, NoEnvResolution>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static PROBE: Mutex<()> = Mutex::new(());
     let key = cli as usize;
+    if let Some(&mode) = MODE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return mode;
+    }
+    let _guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&mode) = MODE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return mode;
     }
@@ -570,6 +575,9 @@ fn no_env_resolution_mode(cli: Cli) -> NoEnvResolution {
     let probe = |mut cmd: Command| -> bool {
         let Ok(empty) = EmptyDir::new() else { return false };
         cmd.current_dir(&empty.0);
+        for var in ["COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES", "COMPOSE_PROJECT_NAME", "COMPOSE_PATH_SEPARATOR"] {
+            cmd.env_remove(var);
+        }
         cmd.args(["compose", "--ansi", "never", "-f", "-", "config", "--no-env-resolution", "--format", "json"]);
         run_cli(cmd, Some(PROBE_YAML), 15)
             .ok()
@@ -587,14 +595,15 @@ fn no_env_resolution_mode(cli: Cli) -> NoEnvResolution {
     mode
 }
 
+type ComposeEnvCache = HashMap<String, (Stamp, Option<Vec<PathBuf>>)>;
+static COMPOSE_ENVS: LazyLock<Mutex<ComposeEnvCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Service `env_file` paths as Compose itself resolves them via
 /// `docker compose --profile * config --no-env-resolution --format json`,
 /// without opening the env files. Cached by the project's base file stamp.
 /// Returns `None` when Compose can't run or an interpolation env file isn't safe,
 /// so callers fall back to the YAML reader.
 fn compose_env_files(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<PathBuf>> {
-    type EnvCache = HashMap<String, (Stamp, Option<Vec<PathBuf>>)>;
-    static COMPOSE_ENVS: LazyLock<Mutex<EnvCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     if p.files.is_empty() && draft.is_none() {
         return None;
     }
@@ -612,8 +621,8 @@ fn compose_env_files(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<P
     }
     let key = format!(
         "{}\0{}\0{}\0{}\0{}\0{}\0{}",
-        cli as usize,
         p.name,
+        cli as usize,
         p.dir,
         p.env_files.join("\0"),
         p.files.join("\0"),
@@ -3499,8 +3508,11 @@ fn stamp_in(p: &Project, draft: Option<&str>) -> Stamp {
     }
     let inc_dotenvs = inc_files.iter().filter_map(|f| Some(f.parent()?.join(".env")));
     out.extend(inc_files.iter().cloned().chain(inc_dotenvs).map(|f| (f.to_string_lossy().into_owned(), t(&f))));
-    for f in &p.files {
-        let text = std::fs::read_to_string(f).unwrap_or_default();
+    for (i, f) in p.files.iter().enumerate() {
+        let text = match draft.filter(|_| i == 0) {
+            Some(d) => std::borrow::Cow::Borrowed(d),
+            None => std::borrow::Cow::Owned(std::fs::read_to_string(f).unwrap_or_default()),
+        };
         let guess = if text.contains("${") { env_guess(&p.dir) } else { Vec::new() };
         for l in text.lines() {
             let l = l.trim().trim_start_matches("- ").trim_start_matches("path:").trim_start_matches("file:").trim().trim_matches(['"', '\'']);
@@ -3585,6 +3597,7 @@ const BY_NAME_FOR: std::time::Duration = std::time::Duration::from_secs(if cfg!(
 pub fn forget_readings(name: &str) {
     let pre = format!("{name}\0");
     READ.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&pre));
+    COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&pre));
 }
 
 fn reading_key(p: &Project, profiles: &[String]) -> String {
@@ -7391,9 +7404,9 @@ mod tests {
             let p = Project { name: "flight".into(), dir: d.to_string_lossy().into(), files: vec![d.join("compose.yaml").to_string_lossy().into()], members: vec![], env_files: Vec::new(), vars: BTreeMap::new() };
             let ts: Vec<_> = (0..4).map(|_| { let p = p.clone(); std::thread::spawn(move || saved_config(slow, &p, &[]).is_ok()) }).collect();
             assert!(ts.into_iter().all(|t| t.join().unwrap()));
-            // The values it reads with (their stand-ins) and the names its
-            // files use, once too.
-            assert_eq!(std::fs::read_to_string(count()).unwrap().lines().count(), 3, "one config for four askers");
+            // The one-time `--no-env-resolution` probe, the values it reads with
+            // (their stand-ins), the names its files use, and the config, once too.
+            assert_eq!(std::fs::read_to_string(count()).unwrap().lines().count(), 4, "one config for four askers");
             let _ = (std::fs::remove_file(count()), std::fs::remove_dir_all(&d));
         }
     }
@@ -9951,11 +9964,14 @@ include: &inc
             assert_eq!(row(counted, p)["byname"], true);
         }
         let first = count_all();
-        // Only `config --variables` and one stand-in `config` per project.
+        // Only `config --variables`, one `--no-env-resolution` env-file scan, and one stand-in `config` per project (plus the one-time probe).
         let runs = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(runs.lines().all(|l| l.contains(" config --variables") || l.contains(" config --format json")), "{runs}");
+        assert!(
+            runs.lines().all(|l| l.contains(" config --variables") || l.contains(" config --format json") || l.contains(" config --no-env-resolution --format json")),
+            "{runs}"
+        );
         assert!(!runs.contains("--quiet") && !runs.contains("--services") && !runs.contains("--hash"), "{runs}");
-        assert!(first <= 20 * 4, "{first}");
+        assert!(first <= 1 + 20 * 4, "{first}");
         for _ in 0..3 {
             for (_, p) in &ps {
                 assert_eq!(row(counted, p)["byname"], true);
