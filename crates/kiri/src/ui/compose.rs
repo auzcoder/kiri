@@ -8212,15 +8212,15 @@ include: &inc
             assert!(files.iter().any(|path| path.file_name().and_then(|n| n.to_str()) == Some(name)), "missing {name} in {files:?}");
         }
 
-        // Compose prints all three secrets; Hider hides all of them.
+        // Compose prints all three fixture values; Hider hides all of them.
         let out = dcli().unwrap().args(["compose", "--profile", "*", "-f"]).arg(&f).arg("config").output().unwrap();
         let rendered = String::from_utf8_lossy(&out.stdout);
-        for secret in ["base-secret-1469", "prod-secret-1469", "debug-secret-1469"] {
-            assert!(rendered.contains(secret), "expected {secret} in compose config: {rendered}{}", String::from_utf8_lossy(&out.stderr));
+        for needle in ["base-secret-1469", "prod-secret-1469", "debug-secret-1469"] {
+            assert!(rendered.contains(needle), "expected fixture value in compose config");
         }
         let shown = Hider::for_project(dcli, &p, None).hide(&rendered);
-        for secret in ["base-secret-1469", "prod-secret-1469", "debug-secret-1469"] {
-            assert!(!shown.contains(secret), "{secret} leaked in {shown}");
+        for needle in ["base-secret-1469", "prod-secret-1469", "debug-secret-1469"] {
+            assert!(!shown.contains(needle), "env_file value leaked in rendered output");
         }
 
         // Cache invalidation tracks Compose-resolved env files.
@@ -8235,8 +8235,8 @@ include: &inc
         std::fs::write(d.join("draft.env"), "DRAFT_API_TOKEN=draft-secret-1469\n").unwrap();
         let draft = "services:\n  app:\n    extends:\n      file: base.yaml\n      service: base\n    env_file:\n      - ./${STAGE}.env\n      - ./draft.env\n";
         let shown_draft = Hider::for_draft(dcli, &p, None, Some(draft)).hide("base-secret-1469-updated prod-secret-1469-updated draft-secret-1469");
-        for secret in ["base-secret-1469-updated", "prod-secret-1469-updated", "draft-secret-1469"] {
-            assert!(!shown_draft.contains(secret), "{secret} leaked in draft: {shown_draft}");
+        for needle in ["base-secret-1469-updated", "prod-secret-1469-updated", "draft-secret-1469"] {
+            assert!(!shown_draft.contains(needle), "env_file value leaked in draft output");
         }
         let _ = std::fs::remove_dir_all(&d);
     }
