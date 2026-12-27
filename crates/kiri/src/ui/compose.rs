@@ -670,13 +670,14 @@ fn compose_env_files_with(cli: Cli, p: &Project, draft: Option<&str>, profiles: 
     let st = stamp_in(p, draft);
     {
         let m = COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner());
-        for k in [&all_key, &scoped_key] {
-            if let Some(entry) = m.get(k).filter(|e| e.stamp == st) {
-                match &entry.files {
-                    Some(v) => return Some(v.clone()),
-                    None if entry.at.elapsed() < BY_NAME_FOR => return None,
-                    None => {}
-                }
+        if let Some(v) = m.get(&all_key).filter(|e| e.stamp == st).and_then(|e| e.files.as_ref()) {
+            return Some(v.clone());
+        }
+        if let Some(entry) = m.get(&scoped_key).filter(|e| e.stamp == st) {
+            match &entry.files {
+                Some(v) => return Some(v.clone()),
+                None if entry.at.elapsed() < BY_NAME_FOR => return None,
+                None => {}
             }
         }
     }
@@ -8335,6 +8336,8 @@ include: &inc
         )
         .unwrap();
         let p_prof = Project { name: "prof1469".into(), dir: d_prof.to_string_lossy().into(), files: vec![f_prof.to_string_lossy().into_owned()], ..Project::default() };
+        // A failed `["*"]` scan must not poison active-profile fallback for narrower callers.
+        assert!(compose_env_files_with(dcli, &p_prof, None, &["*".into()]).is_none());
         let prof_files = compose_env_files(dcli, &p_prof, None).expect("fallback to active profiles");
         assert!(prof_files.iter().any(|path| path.file_name().and_then(|n| n.to_str()) == Some("base.env")), "{prof_files:?}");
         let hidden_prof = Hider::for_project(dcli, &p_prof, None).hide("prof-secret-1469");
