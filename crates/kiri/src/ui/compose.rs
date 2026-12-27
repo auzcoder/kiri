@@ -620,9 +620,10 @@ fn no_env_resolution_mode(cli: Cli) -> NoEnvResolution {
 }
 
 struct ComposeEnvEntry {
-    projects: std::collections::HashSet<String>,
+    project: String,
     stamp: Stamp,
-    files: Vec<PathBuf>,
+    at: std::time::Instant,
+    files: Option<Vec<PathBuf>>,
 }
 type ComposeEnvCache = HashMap<String, ComposeEnvEntry>;
 static COMPOSE_ENVS: LazyLock<Mutex<ComposeEnvCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -631,7 +632,9 @@ static COMPOSE_ENVS: LazyLock<Mutex<ComposeEnvCache>> = LazyLock::new(|| Mutex::
 /// `docker compose --profile * config --no-env-resolution --format json`,
 /// without opening the env files. Falls back to active `profiles` when an
 /// inactive profile breaks `--profile *`. Cached by the project's base file
-/// stamp; failures are not cached indefinitely.
+/// stamp; deterministic Compose failures are cached for `BY_NAME_FOR` so
+/// unchanged broken projects don't re-spawn Compose on every poll, while
+/// transient CLI/spawn/timeout failures are never cached.
 fn compose_env_files(cli: Cli, p: &Project, draft: Option<&str>) -> Option<Vec<PathBuf>> {
     compose_env_files_with(cli, p, draft, &[])
 }
@@ -653,8 +656,9 @@ fn compose_env_files_with(cli: Cli, p: &Project, draft: Option<&str>, profiles: 
         return None;
     }
     let base_key = format!(
-        "{}\0{}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}",
         cli as usize,
+        p.name,
         p.dir,
         p.env_files.join("\0"),
         p.files.join("\0"),
@@ -665,46 +669,77 @@ fn compose_env_files_with(cli: Cli, p: &Project, draft: Option<&str>, profiles: 
     let scoped_key = format!("{base_key}\0{}", profiles.join(","));
     let st = stamp_in(p, draft);
     {
-        let mut m = COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner());
         for k in [&all_key, &scoped_key] {
-            if let Some(entry) = m.get_mut(k).filter(|e| e.stamp == st) {
-                if !p.name.is_empty() {
-                    entry.projects.insert(p.name.clone());
+            if let Some(entry) = m.get(k).filter(|e| e.stamp == st) {
+                match &entry.files {
+                    Some(v) => return Some(v.clone()),
+                    None if entry.at.elapsed() < BY_NAME_FOR => return None,
+                    None => {}
                 }
-                return Some(entry.files.clone());
             }
         }
     }
-    let run_scan = |prof_args: Vec<String>| -> Option<Vec<PathBuf>> {
+    enum ScanOutcome {
+        Ok(Vec<PathBuf>),
+        DeterministicFail,
+        TransientFail,
+    }
+    let run_scan = |prof_args: Vec<String>| -> ScanOutcome {
         let mut args = project_args(p, draft.map(|_| "-"));
         args.extend(prof_args);
         args.extend(["config".into(), "--no-env-resolution".into(), "--format".into(), "json".into()]);
-        let base = cli_for(cli, p).ok()?;
+        let Ok(base) = cli_for(cli, p) else {
+            return ScanOutcome::TransientFail;
+        };
         let mut cmd = match mode {
             NoEnvResolution::Direct => base,
-            NoEnvResolution::Bundled => bundled(&base)?,
-            NoEnvResolution::Unsupported => return None,
+            NoEnvResolution::Bundled => match bundled(&base) {
+                Some(c) => c,
+                None => return ScanOutcome::TransientFail,
+            },
+            NoEnvResolution::Unsupported => return ScanOutcome::TransientFail,
         };
         cmd.args(args);
-        run_cli(cmd, draft, 30).ok().and_then(|o| env_files_json(&o, &p.dir))
+        match run_ran(cmd, draft, 30) {
+            Ran::Passed(o) => match env_files_json(&o, &p.dir) {
+                Some(v) => ScanOutcome::Ok(v),
+                None => ScanOutcome::DeterministicFail,
+            },
+            Ran::Failed(e) if e.starts_with("couldn't run docker compose:") => ScanOutcome::TransientFail,
+            Ran::Failed(_) => ScanOutcome::DeterministicFail,
+            Ran::TimedOut(_) => ScanOutcome::TransientFail,
+        }
     };
-    let (cache_key, files) = if let Some(v) = run_scan(vec!["--profile".into(), "*".into()]) {
-        (all_key, v)
-    } else if let Some(v) = run_scan(profile_args(profiles)) {
-        (scoped_key, v)
-    } else {
-        return None;
+    let (cache_key, result) = match run_scan(vec!["--profile".into(), "*".into()]) {
+        ScanOutcome::Ok(v) => (all_key, Some(v)),
+        ScanOutcome::TransientFail => return None,
+        ScanOutcome::DeterministicFail => {
+            if profiles.len() == 1 && profiles[0] == "*" {
+                (scoped_key, None)
+            } else {
+                match run_scan(profile_args(profiles)) {
+                    ScanOutcome::Ok(v) => (scoped_key, Some(v)),
+                    ScanOutcome::DeterministicFail => (scoped_key, None),
+                    ScanOutcome::TransientFail => return None,
+                }
+            }
+        }
     };
     let mut m = COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner());
     if m.len() > 256 {
         m.clear();
     }
-    let mut projects = std::collections::HashSet::new();
-    if !p.name.is_empty() {
-        projects.insert(p.name.clone());
-    }
-    m.insert(cache_key, ComposeEnvEntry { projects, stamp: st, files: files.clone() });
-    Some(files)
+    m.insert(
+        cache_key,
+        ComposeEnvEntry {
+            project: p.name.clone(),
+            stamp: st,
+            at: std::time::Instant::now(),
+            files: result.clone(),
+        },
+    );
+    result
 }
 
 /// Extract every service's `env_file` paths (including `pre_start` /
@@ -3631,9 +3666,13 @@ fn stamp_in(p: &Project, draft: Option<&str>) -> Stamp {
 /// [`stamp_in`], plus the service `env_file`s Compose resolves via
 /// `--no-env-resolution` (such as through `extends:` or `${VAR}` paths).
 fn stamp_for(cli: Cli, p: &Project, draft: Option<&str>) -> Stamp {
+    stamp_for_profiles(cli, p, draft, &[])
+}
+
+fn stamp_for_profiles(cli: Cli, p: &Project, draft: Option<&str>, profiles: &[String]) -> Stamp {
     let t = |f: &Path| std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok();
     let mut out = stamp_in(p, draft);
-    if let Some(paths) = compose_env_files(cli, p, draft) {
+    if let Some(paths) = compose_env_files_with(cli, p, draft, profiles) {
         let mut seen: std::collections::HashSet<String> = out.iter().map(|(k, _)| k.clone()).collect();
         for path in paths {
             let s = path.to_string_lossy().into_owned();
@@ -3696,7 +3735,7 @@ const BY_NAME_FOR: std::time::Duration = std::time::Duration::from_secs(if cfg!(
 pub fn forget_readings(name: &str) {
     let pre = format!("{name}\0");
     READ.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&pre));
-    COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, e| !e.projects.contains(name));
+    COMPOSE_ENVS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, e| e.project != name);
 }
 
 fn reading_key(p: &Project, profiles: &[String]) -> String {
@@ -3718,7 +3757,7 @@ fn saved_reading(cli: Cli, p: &Project, profiles: &[String], name: bool) -> Read
     let key = reading_key(p, profiles);
     let lock = READING.lock().unwrap_or_else(|e| e.into_inner()).entry(PathBuf::from(&key)).or_default().clone();
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let stamp = stamp_for(cli, p, None);
+    let stamp = stamp_for_profiles(cli, p, None, profiles);
     let kept = READ.lock().unwrap_or_else(|e| e.into_inner()).get(&key).filter(|r| if r.loose { r.stamp.first() == stamp.first() && r.at.elapsed() < BY_NAME_FOR } else { r.stamp == stamp }).cloned();
     let mut r = kept.unwrap_or_else(|| {
         let (read, loose) = config_state(cli, p, None, profiles);
@@ -8311,6 +8350,44 @@ include: &inc
         std::fs::write(d_prof.join("deep.yaml"), "services:\n  deep:\n    image: alpine\n    env_file: ./deep.env\n").unwrap();
         let after_deep = compose_env_files(dcli, &p_prof, None).unwrap();
         assert!(after_deep.iter().any(|path| path.file_name().and_then(|n| n.to_str()) == Some("deep.env")), "{after_deep:?}");
+
+        // Deterministic Compose failure (e.g. missing include file) is cached against the same stamp
+        // so unchanged broken projects do not keep re-spawning Compose on every refresh.
+        #[cfg(unix)]
+        {
+            static BROKEN_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            fn counted_broken() -> io::Result<Command> {
+                BROKEN_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                dcli()
+            }
+            let d_broken = tdir("envbroken1469");
+            let f_broken = d_broken.join("compose.yaml");
+            std::fs::write(&f_broken, "include:\n  - ./does-not-exist.yaml\nservices:\n  app:\n    image: alpine\n").unwrap();
+            let p_broken = Project { name: "broken1469".into(), dir: d_broken.to_string_lossy().into(), files: vec![f_broken.to_string_lossy().into_owned()], ..Project::default() };
+            assert!(compose_env_files(counted_broken, &p_broken, None).is_none());
+            let after_first = BROKEN_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(after_first > 0);
+            for _ in 0..3 {
+                assert!(compose_env_files(counted_broken, &p_broken, None).is_none());
+            }
+            assert_eq!(BROKEN_RUNS.load(std::sync::atomic::Ordering::SeqCst), after_first, "cached failure must not re-spawn Compose");
+            forget_readings(&p_broken.name);
+            assert!(compose_env_files(counted_broken, &p_broken, None).is_none());
+            assert!(BROKEN_RUNS.load(std::sync::atomic::Ordering::SeqCst) > after_first, "forget_readings must evict cached failure");
+            let _ = std::fs::remove_dir_all(&d_broken);
+        }
+
+        // Two projects sharing the same file with different names do not collide on ${COMPOSE_PROJECT_NAME}.
+        let d_share = tdir("envprojname1469");
+        let f_share = d_share.join("compose.yaml");
+        std::fs::write(&f_share, "services:\n  app:\n    image: alpine\n    env_file:\n      - ./${COMPOSE_PROJECT_NAME}.env\n").unwrap();
+        let p_alpha = Project { name: "alpha1469".into(), dir: d_share.to_string_lossy().into(), files: vec![f_share.to_string_lossy().into_owned()], ..Project::default() };
+        let p_beta = Project { name: "beta1469".into(), ..p_alpha.clone() };
+        let files_a = compose_env_files(dcli, &p_alpha, None).unwrap();
+        let files_b = compose_env_files(dcli, &p_beta, None).unwrap();
+        assert!(files_a.iter().any(|path| path.file_name().and_then(|n| n.to_str()) == Some("alpha1469.env")), "{files_a:?}");
+        assert!(files_b.iter().any(|path| path.file_name().and_then(|n| n.to_str()) == Some("beta1469.env")), "{files_b:?}");
+        let _ = std::fs::remove_dir_all(&d_share);
 
         let _ = (std::fs::remove_dir_all(&d), std::fs::remove_dir_all(&d_sec), std::fs::remove_dir_all(&d_prof));
     }
