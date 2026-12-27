@@ -120,17 +120,113 @@ static NAT_STATE: NatFallbackState = NatFallbackState::new();
 /// defence-in-depth so `ports` never binds, NAT-publishes, or vsock-relays an
 /// `--internal` network endpoint.
 static INTERNAL_SUBNETS: Mutex<Vec<([u8; 4], u8)>> = Mutex::new(Vec::new());
+/// IPv6 subnets of `--internal` networks, synced from `Engine` alongside
+/// `INTERNAL_SUBNETS` so Linux/WSL published-port listeners reject peers from
+/// `--internal` networks on both IPv4 and IPv6.
+#[cfg(target_os = "linux")]
+static INTERNAL_SUBNETS6: Mutex<Vec<([u8; 16], u8)>> = Mutex::new(Vec::new());
+
+/// Bridge interface names of `--internal` networks, synced from `Engine` so
+/// IPv6 link-local peers (`fe80::...%<bridge>`) arriving on an `--internal`
+/// bridge are rejected by their kernel-assigned `scope_id`.
+#[cfg(target_os = "linux")]
+static INTERNAL_BRIDGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn set_internal_subnets(subnets: Vec<([u8; 4], u8)>) {
     *INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_internal_subnets6(subnets: Vec<([u8; 16], u8)>) {
+    *INTERNAL_SUBNETS6.lock().unwrap_or_else(|e| e.into_inner()) = subnets;
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_internal_bridges(bridges: Vec<String>) {
+    *INTERNAL_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()) = bridges;
 }
 
 fn current_internal_subnets() -> Vec<([u8; 4], u8)> {
     INTERNAL_SUBNETS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+#[cfg(target_os = "linux")]
+fn current_internal_subnets6() -> Vec<([u8; 16], u8)> {
+    INTERNAL_SUBNETS6.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn current_internal_bridges() -> Vec<String> {
+    INTERNAL_BRIDGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn ifindex_name(idx: u32) -> Option<String> {
+    if idx == 0 {
+        return None;
+    }
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `buf` is IF_NAMESIZE bytes long as required by `if_indextoname`.
+    let ptr = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `if_indextoname` NUL-terminates `buf` on non-null return.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok().map(str::to_owned)
+}
+
 fn is_internal_ip_in(ip: [u8; 4], subnets: &[([u8; 4], u8)]) -> bool {
     ip != [0; 4] && subnets.iter().any(|&(net, prefix)| cidr_contains(net, prefix, ip))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_internal_peer_in(
+    peer: SocketAddr,
+    v4: &[([u8; 4], u8)],
+    v6: &[([u8; 16], u8)],
+    bridges: &[String],
+    resolve_ifname: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    if let SocketAddr::V6(sa) = peer
+        && sa.ip().is_unicast_link_local()
+        && !bridges.is_empty()
+    {
+        return match resolve_ifname(sa.scope_id()) {
+            Some(name) => bridges.iter().any(|b| b == &name),
+            // Fail closed if the kernel scope_id cannot be resolved while an
+            // --internal bridge exists.
+            None => true,
+        };
+    }
+    match peer.ip().to_canonical() {
+        IpAddr::V4(ip) => is_internal_ip_in(ip.octets(), v4),
+        IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            octets != [0; 16] && v6.iter().any(|&(net, prefix)| cidr6_contains(net, prefix, octets))
+        }
+    }
+}
+
+/// Encodes actually-bound non-loopback host sockets into `GuardPorts` lines
+/// (`"4|6\ttcp|udp\t<bind_ip>\t<port>"`) for the Linux host agent.
+#[cfg(any(target_os = "linux", test))]
+fn build_internal_guard_specs(bound_sockets: &[(String, String, u16)]) -> String {
+    let mut lines = Vec::new();
+    for (proto, bind_ip, port) in bound_sockets {
+        if *port == 0 || (proto != "tcp" && proto != "udp") {
+            continue;
+        }
+        let Ok(ip) = bind_ip.parse::<IpAddr>() else { continue };
+        if ip.is_loopback() {
+            continue;
+        }
+        let fam = if ip.is_ipv6() { "6" } else { "4" };
+        let line = format!("{fam}\t{proto}\t{ip}\t{port}");
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 fn check_open_endpoint(ip: [u8; 4], target_internal: bool, internal_subnets: &[([u8; 4], u8)]) -> io::Result<()> {
@@ -203,10 +299,10 @@ pub fn vm_has_uplink() -> bool {
 
 static HOST_PORT_53_BINDS: AtomicUsize = AtomicUsize::new(0);
 
-struct HostPort53Guard;
+pub(crate) struct HostPort53Guard;
 
 impl HostPort53Guard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         HOST_PORT_53_BINDS.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         kiri_vmm::usernet::enter_skip_loopback_dns();
@@ -291,7 +387,7 @@ fn take_budget(state: Option<(f64, Instant)>, now: Instant) -> ((f64, Instant), 
 }
 
 /// One relayed connection; `peer` is set for one from another machine.
-struct TcpPermit {
+pub(crate) struct TcpPermit {
     peer: Option<IpAddr>,
 }
 
@@ -308,6 +404,10 @@ impl Drop for TcpPermit {
             }
         }
     }
+}
+
+pub(crate) fn acquire_tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
+    tcp_permit(peer)
 }
 
 fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
@@ -1410,6 +1510,43 @@ fn peer_allowed(peer: IpAddr, loopback_only: bool) -> bool {
     !loopback_only || peer.to_canonical().is_loopback()
 }
 
+/// Checks both the macOS low-port loopback restriction and (on Linux/WSL) that
+/// a peer on an `--internal` network (by IPv4/IPv6 subnet or IPv6 link-local
+/// `scope_id`) cannot reach published external container ports through its own
+/// bridge gateway.
+#[cfg(any(target_os = "linux", test))]
+fn peer_allowed_for_listener_with(
+    peer: SocketAddr,
+    loopback_only: bool,
+    reject_internal: bool,
+    internal_v4: &[([u8; 4], u8)],
+    internal_v6: &[([u8; 16], u8)],
+    internal_bridges: &[String],
+    resolve_ifname: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    peer_allowed(peer.ip(), loopback_only)
+        && !(reject_internal && is_internal_peer_in(peer, internal_v4, internal_v6, internal_bridges, resolve_ifname))
+}
+
+fn peer_allowed_for_listener(peer: SocketAddr, loopback_only: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        peer_allowed_for_listener_with(
+            peer,
+            loopback_only,
+            true,
+            &current_internal_subnets(),
+            &current_internal_subnets6(),
+            &current_internal_bridges(),
+            ifindex_name,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        peer_allowed(peer.ip(), loopback_only)
+    }
+}
+
 fn bind_with_macos_low_loopback_checked(
     addr: SocketAddr,
     port: u16,
@@ -1561,6 +1698,53 @@ fn publish_linux_host<T, U>(
     }
 }
 
+fn should_retry_optional_bind(required: bool, err: &io::Error, attempt: usize, max_attempts: usize) -> bool {
+    !required && err.kind() == io::ErrorKind::AddrInUse && attempt < max_attempts
+}
+
+/// Runs the random-wildcard dual-stack bind loop over `addrs`, retrying up to
+/// `max_attempts` times when an optional secondary bind (typically IPv6 `::`)
+/// returns `AddrInUse`, dropping every socket opened in the failed attempt.
+fn bind_addrs_with_retry<S, E, F>(
+    addrs: &[(String, bool)],
+    initial_port: u16,
+    max_attempts: usize,
+    mut bind_one: F,
+) -> Result<Vec<(String, u16, S)>, E>
+where
+    F: FnMut(&str, u16, bool) -> Result<Option<(u16, S)>, (io::Error, E)>,
+{
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let mut bound: Vec<(String, u16, S)> = Vec::with_capacity(addrs.len());
+        let mut port = initial_port;
+        let mut retry = false;
+        for (ip, required) in addrs {
+            match bind_one(ip, port, *required) {
+                Ok(Some((actual_port, sock))) => {
+                    port = actual_port;
+                    bound.push((ip.clone(), port, sock));
+                }
+                Ok(None) => continue,
+                Err((_, err)) if *required => return Err(err),
+                Err((io_err, _)) if should_retry_optional_bind(*required, &io_err, attempt, max_attempts) => {
+                    bound.clear();
+                    retry = true;
+                    break;
+                }
+                Err((io_err, _)) => {
+                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = io_err);
+                    continue;
+                }
+            }
+        }
+        if !retry {
+            return Ok(bound);
+        }
+    }
+}
+
 /// Binds every port first (so a clash fails the start cleanly), then starts
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
@@ -1610,24 +1794,37 @@ fn start_checked(
     let mut udp: Vec<(Binding, Option<String>, String, u16, bool, UdpSocket)> = Vec::new();
     for b in bindings {
         // A port picked by the kernel (0) is picked once: the `::` listener
-        // takes the one 0.0.0.0 got.
-        let mut port = b.host_port;
-        for (ip, required) in listen_addrs(b, default_ip) {
-            let addr = host_addr(&ip, port)?;
+        // takes the one 0.0.0.0 got. When binding a random wildcard port
+        // (`b.host_port == 0`), if `::` is already held by another process
+        // (`AddrInUse`), retry with a fresh ephemeral port so clients connecting
+        // to `localhost:<port>` over IPv6 (`::1`) never hit an unrelated server.
+        let addrs = listen_addrs(b, default_ip);
+        let max_attempts = if b.host_port == 0 && addrs.len() > 1 { 16 } else { 1 };
+        enum BoundSock {
+            Tcp(TcpListener),
+            Udp(UdpSocket),
+        }
+        let bound_for_binding = bind_addrs_with_retry(&addrs, b.host_port, max_attempts, |ip, port, required| {
+            let addr = host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
             let taken = |e: io::Error, lookup_ip: &str| {
-                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
+                if !required {
+                    let dup = io::Error::new(e.kind(), e.to_string());
+                    return (e, dup);
+                }
+                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.to_owned() };
                 // Docker's words, then who has the port: one of our own
                 // containers first (matched against the socket address that
                 // actually failed to bind), else the program outside Kiri.
                 let by = (e.kind() == io::ErrorKind::AddrInUse)
                     .then(|| resolve_holder(b.host_port, &b.proto, lookup_ip).or_else(|| holder(b.host_port, b.proto == "udp")))
                     .flatten();
-                format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
+                let formatted = format_bind_error(io::Error::new(e.kind(), e.to_string()), &shown, ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active());
+                (e, formatted)
             };
             let is_udp = b.proto == "udp";
             let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback_checked(addr, port, is_udp, super::domains::step_aside) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
-                Ok((s, false)) => (Ok(s), ip.clone(), false),
+                Ok((s, false)) => (Ok(s), ip.to_owned(), false),
                 Err((e, true)) => (Err(e), wildcard_of(addr).ip().to_string(), true),
                 // In WSL 2, a Windows host interface IP (`-p <WinLANIP>:port:cport`)
                 // is not assigned inside the Linux VM (`EADDRNOTAVAIL` / os error 99).
@@ -1639,7 +1836,7 @@ fn start_checked(
                 Err((e, false))
                     if in_wsl
                         && (e.kind() == io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
-                        && is_windows_host_ip(&ip) =>
+                        && is_windows_host_ip(ip) =>
                 {
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
@@ -1651,58 +1848,59 @@ fn start_checked(
                             false,
                         )
                     } else {
-                        (Err(e), ip.clone(), false)
+                        (Err(e), ip.to_owned(), false)
                     }
                 }
-                Err((e, false)) => (Err(e), ip.clone(), false),
+                Err((e, false)) => (Err(e), ip.to_owned(), false),
             };
-            let sock = match bound {
-                Ok(s) => s,
-                Err(e) if required => return Err(taken(e, &bind_ip)),
-                // No IPv6 on this host, or `::` of this port held by something
-                // else: IPv4 alone, as Docker does without IPv6.
-                Err(e) => {
-                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
-                    continue;
-                }
-            };
+            let sock = bound.map_err(|e| taken(e, &bind_ip))?;
             if is_udp {
                 let s = UdpSocket::from(sock);
-                s.set_nonblocking(true)?;
-                port = s.local_addr()?.port();
-                udp.push((b.clone(), Some(ip), bind_ip.clone(), port, loopback_only, s));
-                // WSL 2's localhostForwarding never forwards UDP, so `kiri-win`
-                // forwards Windows UDP ports (including 127.0.0.1:port/udp) to
-                // `<wsl_eth0>:<port>/udp`. Ensure `<wsl_eth0>:<port>/udp` is
-                // also bound/DNATed inside WSL when the primary bind was loopback
-                // or IPv6-only.
-                if let Some(eth0) = wsl_eth0 {
-                    let eth0_str = eth0.to_string();
-                    if bind_ip != "0.0.0.0"
-                        && bind_ip != eth0_str
-                        && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                        && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
-                    {
-                        let aux = UdpSocket::from(aux_fd);
-                        let _ = aux.set_nonblocking(true);
-                        udp.push((b.clone(), None, eth0_str, port, false, aux));
+                s.set_nonblocking(true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+                let actual_port = s.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+                Ok(Some((actual_port, (bind_ip, loopback_only, BoundSock::Udp(s)))))
+            } else {
+                let l = TcpListener::from(sock);
+                l.set_nonblocking(true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+                let actual_port = l.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+                Ok(Some((actual_port, (bind_ip, loopback_only, BoundSock::Tcp(l)))))
+            }
+        })?;
+        for (ip, port, (bind_ip, loopback_only, sock)) in bound_for_binding {
+            match sock {
+                BoundSock::Udp(s) => {
+                    udp.push((b.clone(), Some(ip), bind_ip.clone(), port, loopback_only, s));
+                    // WSL 2's localhostForwarding never forwards UDP, so `kiri-win`
+                    // forwards Windows UDP ports (including 127.0.0.1:port/udp) to
+                    // `<wsl_eth0>:<port>/udp`. Ensure `<wsl_eth0>:<port>/udp` is
+                    // also bound/DNATed inside WSL when the primary bind was loopback
+                    // or IPv6-only.
+                    if let Some(eth0) = wsl_eth0 {
+                        let eth0_str = eth0.to_string();
+                        if bind_ip != "0.0.0.0"
+                            && bind_ip != eth0_str
+                            && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                            && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
+                        {
+                            let aux = UdpSocket::from(aux_fd);
+                            let _ = aux.set_nonblocking(true);
+                            udp.push((b.clone(), None, eth0_str, port, false, aux));
+                        }
                     }
                 }
-                continue;
-            }
-            let l = TcpListener::from(sock);
-            l.set_nonblocking(true)?;
-            port = l.local_addr()?.port();
-            listeners.push((b.clone(), Some(ip.clone()), bind_ip.clone(), port, loopback_only, l));
-            if let Some(eth0) = wsl_eth0 {
-                let eth0_str = eth0.to_string();
-                if ip == "::"
-                    && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                    && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
-                {
-                    let aux = TcpListener::from(aux_fd);
-                    let _ = aux.set_nonblocking(true);
-                    listeners.push((b.clone(), None, eth0_str, port, false, aux));
+                BoundSock::Tcp(l) => {
+                    listeners.push((b.clone(), Some(ip.clone()), bind_ip, port, loopback_only, l));
+                    if let Some(eth0) = wsl_eth0 {
+                        let eth0_str = eth0.to_string();
+                        if ip == "::"
+                            && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                            && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
+                        {
+                            let aux = TcpListener::from(aux_fd);
+                            let _ = aux.set_nonblocking(true);
+                            listeners.push((b.clone(), None, eth0_str, port, false, aux));
+                        }
+                    }
                 }
             }
         }
@@ -1754,6 +1952,17 @@ fn start_checked(
         }
         udp = res.relay_udp;
         listeners = res.relay_tcp;
+        #[cfg(target_os = "linux")]
+        {
+            let guard_specs = build_internal_guard_specs(&fw.bound_sockets);
+            if !guard_specs.is_empty() {
+                if let Err(e) = vm.guard_ports(&publish_id, &guard_specs) {
+                    crate::diag::debug!("internal port input guard not installed", id = &id[..id.len().min(12)], error = e);
+                } else if fw.kernel.is_none() {
+                    fw.loopback = Some((vm.clone(), publish_id.clone()));
+                }
+            }
+        }
     }
     for (b, rep_ip, _bind_ip, port, loopback_only, sock) in udp {
         let (wake_r, wake_w) = pipe()?;
@@ -1942,7 +2151,10 @@ fn udp_loop_with(
             break; // the container stopped
         }
         while let Ok((len, peer)) = sock.recv_from(&mut buf) {
-            if !peer_allowed(peer.ip(), loopback_only) {
+            if !peer_allowed_for_listener(peer, loopback_only) {
+                if let Some(s) = sessions.remove(&peer) {
+                    s.close();
+                }
                 continue;
             }
             if !sessions.contains_key(&peer) {
@@ -2041,7 +2253,7 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
             return; // the container stopped
         }
         while let Ok((client, from)) = listener.accept() {
-            if !peer_allowed(from.ip(), loopback_only)
+            if !peer_allowed_for_listener(from, loopback_only)
                 || (loopback_only && !client.local_addr().is_ok_and(|a| peer_allowed(a.ip(), true)))
             {
                 continue;
@@ -2219,6 +2431,46 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
     let _ = client_write.shutdown(pass_on(down));
     let _ = up.join();
     // `guest` drops here: the vsock connection is released on the VM's queue.
+    drop(guest);
+    Ok(())
+}
+
+/// Relays one host TCP connection for `kiri raw run -p HOST:GUEST` to
+/// `ip:port` inside the raw guest. On Linux the host reaches the bridge IP
+/// directly via `splice(2)`; on macOS it dials the guest agent's framed vsock
+/// relay (`RELAY_FRAMED_PORT`, falling back to `RELAY_PORT` if needed).
+pub(crate) fn relay_raw_tcp(client: TcpStream, connector: &kiri_vmm::Connector, ip: [u8; 4], port: u16) -> io::Result<()> {
+    if let Err(e) = client.set_nonblocking(false).and_then(|()| relayed_tcp(&client)) {
+        crate::diag::debug!("raw published port client left before relay", port = port, error = e);
+        return Ok(());
+    }
+    if cfg!(target_os = "linux") {
+        return relay_direct(client, ip, port);
+    }
+    let (guest, framed) = match dial_framed(&FRAMED_RELAY_SEEN, &NO_FRAMED_RELAY, || connector.connect(RELAY_FRAMED_PORT))? {
+        Some(g) => (g, true),
+        None => (connector.connect(RELAY_PORT)?, false),
+    };
+    let mut header = [0u8; 6];
+    header[..4].copy_from_slice(&ip);
+    header[4..].copy_from_slice(&port.to_be_bytes());
+    std::fs::File::from(guest.fd.try_clone()?).write_all(&header)?;
+    vsock_stall(guest.fd.as_raw_fd())?;
+    let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
+    let mut client_read = client.try_clone()?;
+    let mut client_write = client;
+    let up = std::thread::Builder::new().name("kiri-raw-up".into()).spawn(move || {
+        let how = match pass_on(copy(&mut client_read, &mut to_guest)) {
+            Shutdown::Write => libc::SHUT_WR,
+            _ => libc::SHUT_RDWR,
+        };
+        // SAFETY: shutting down a socket we own.
+        unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
+    })?;
+    let down = if framed { copy_frames(&mut from_guest, &mut client_write) } else { copy(&mut from_guest, &mut client_write) };
+    let _ = client_write.shutdown(pass_on(down));
+    let _ = up.join();
     drop(guest);
     Ok(())
 }
@@ -2798,6 +3050,16 @@ pub fn cidr_contains(net: [u8; 4], prefix: u8, ip: [u8; 4]) -> bool {
     (u32::from_be_bytes(ip) & mask) == (u32::from_be_bytes(net) & mask)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub fn cidr6_contains(net: [u8; 16], prefix: u8, ip: [u8; 16]) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let shift = 128u32.saturating_sub(u32::from(prefix.min(128)));
+    let mask = if shift == 128 { 0 } else { u128::MAX << shift };
+    (u128::from_be_bytes(ip) & mask) == (u128::from_be_bytes(net) & mask)
+}
+
 /// Whether the host egress dialer may connect to `ip:port` on behalf of a
 /// container. Rejects loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`),
 /// link-local (`169.254.0.0/16`), multicast and reserved (`224.0.0.0/4`,
@@ -2839,7 +3101,7 @@ fn current_vm_subnets() -> Vec<([u8; 4], u8)> {
 
 /// Whether the host egress dialer may connect to `ip:port` now, given the VM
 /// NAT subnets learned so far.
-fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
+pub(super) fn egress_target_allowed(ip: std::net::Ipv4Addr, port: u16) -> bool {
     egress_allowed(ip, port, &current_vm_subnets())
 }
 
@@ -5617,7 +5879,7 @@ fn flush_nonblock(fd: std::os::fd::RawFd, buf: &mut VecDeque<u8>, chunk_cap: usi
 /// or EOF) and any buffered response drains (or stalls past `TCP_STALL`),
 /// both directions of `guest` are shut down (`SHUT_RDWR`) so a half-open
 /// guest connection can never leave a relay blocked or pin a container permit.
-fn relay_engine_api(
+pub(super) fn relay_engine_api(
     guest: &OwnedFd,
     serve: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
 ) -> io::Result<()> {
@@ -8794,6 +9056,61 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
     }
 
     #[test]
+    fn listener_rejects_internal_ipv4_ipv6_and_mapped_peers_on_linux() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+        let v4 = [([172, 22, 0, 0], 16), ([10, 99, 4, 0], 24)];
+        let v6_net = [0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let v6 = [(v6_net, 64)];
+        let bridges = vec!["kiri1".to_owned()];
+        let resolve = |idx: u32| match idx {
+            7 => Some("kiri1".to_owned()),
+            8 => Some("kiri0".to_owned()),
+            _ => None,
+        };
+
+        let int4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 22, 0, 2)), 40000);
+        let int4_mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::new(172, 22, 0, 2).to_ipv6_mapped()), 40000);
+        let open4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 23, 0, 2)), 40000);
+        let int6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), 40000);
+        let open6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from([0xfd, 0x00, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])), 40000);
+        let ll_ip = Ipv6Addr::from([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let ll_internal = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 7));
+        let ll_open = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 8));
+        let ll_unknown = SocketAddr::V6(SocketAddrV6::new(ll_ip, 40000, 0, 0));
+        let lo4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
+
+        assert!(!super::peer_allowed_for_listener_with(int4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(int4_mapped, false, true, &v4, &v6, &bridges, resolve), "IPv4-mapped IPv6 internal peer must be rejected");
+        assert!(!super::peer_allowed_for_listener_with(int6, false, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(ll_internal, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer on internal bridge must be rejected");
+        assert!(!super::peer_allowed_for_listener_with(ll_unknown, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer with unknown scope_id fails closed when internal bridges exist");
+        assert!(super::peer_allowed_for_listener_with(ll_open, false, true, &v4, &v6, &bridges, resolve), "IPv6 link-local peer on open bridge stays allowed");
+        assert!(super::peer_allowed_for_listener_with(ll_unknown, false, true, &v4, &v6, &[], resolve), "link-local stays allowed when no internal bridge exists");
+        assert!(super::peer_allowed_for_listener_with(open4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(open6, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(lo4, false, true, &v4, &v6, &bridges, resolve));
+        assert!(super::peer_allowed_for_listener_with(lo4, true, true, &v4, &v6, &bridges, resolve));
+        assert!(!super::peer_allowed_for_listener_with(open4, true, true, &v4, &v6, &bridges, resolve));
+        // When reject_internal is false (macOS), non-internal checks keep existing behavior.
+        assert!(super::peer_allowed_for_listener_with(int4, false, false, &v4, &v6, &bridges, resolve));
+
+        // Guard specs include IPv4, IPv6, and UDP non-loopback sockets and skip loopback.
+        let specs = super::build_internal_guard_specs(&[
+            ("tcp".into(), "0.0.0.0".into(), 8080),
+            ("tcp".into(), "::".into(), 8080),
+            ("udp".into(), "::".into(), 53),
+            ("tcp".into(), "127.0.0.1".into(), 9000),
+            ("tcp".into(), "::1".into(), 9001),
+        ]);
+        assert_eq!(specs, "4\ttcp\t0.0.0.0\t8080\n6\ttcp\t::\t8080\n6\tudp\t::\t53");
+
+        // Prefix boundary checks for cidr6_contains.
+        assert!(super::cidr6_contains(v6_net, 64, [0xfd, 0x00, 0x22, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
+        assert!(!super::cidr6_contains(v6_net, 64, [0xfd, 0x00, 0x22, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(super::cidr6_contains([0; 16], 0, [0xff; 16]));
+    }
+
+    #[test]
     fn icmp_egress_rewrites_echo_and_error_replies_and_caps_flows_per_source() {
         let t0 = Instant::now();
         let quota = std::sync::Arc::new(std::sync::Mutex::new(super::IcmpGlobalQuota::new(4, 2)));
@@ -8976,5 +9293,76 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn random_wildcard_port_retries_on_optional_ipv6_addr_in_use() {
+        let e_in_use = io::Error::from(io::ErrorKind::AddrInUse);
+        let e_no_v6 = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        assert!(super::should_retry_optional_bind(false, &e_in_use, 1, 16));
+        assert!(super::should_retry_optional_bind(false, &e_in_use, 15, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_in_use, 16, 16));
+        assert!(!super::should_retry_optional_bind(true, &e_in_use, 1, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_no_v6, 1, 16));
+        assert!(!super::should_retry_optional_bind(false, &e_in_use, 1, 1));
+
+        // Exercise the production `bind_addrs_with_retry` loop directly: force the
+        // first 2 attempts to collide on optional `::` with AddrInUse, verify both
+        // abandoned IPv4 sockets are dropped on retry, and attempt 3 succeeds with
+        // both 0.0.0.0 and :: bound on a fresh port.
+        let addrs = vec![("0.0.0.0".to_owned(), true), ("::".to_owned(), false)];
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct DropTrack(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DropTrack {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut calls = 0usize;
+        let res = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            calls += 1;
+            if ip == "0.0.0.0" {
+                let picked = match calls {
+                    1 => 41001,
+                    3 => 41002,
+                    _ => 41003,
+                };
+                Ok(Some((picked, DropTrack(dropped.clone()))))
+            } else if port < 41003 {
+                Err((io::Error::from(io::ErrorKind::AddrInUse), io::Error::from(io::ErrorKind::AddrInUse)))
+            } else {
+                Ok(Some((port, DropTrack(dropped.clone()))))
+            }
+        })
+        .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].1, 41003);
+        assert_eq!(res[1].1, 41003);
+        // Both abandoned IPv4 sockets from attempts 1 and 2 were dropped on retry.
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(res);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // Real OS TCP & UDP bind through `bind_addrs_with_retry` on an ephemeral port.
+        let tcp_bound = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            let addr = super::host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let fd = super::bind_socket(addr, false).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let l = std::net::TcpListener::from(fd);
+            let actual = l.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+            Ok(Some((actual, l)))
+        })
+        .unwrap();
+        assert!(!tcp_bound.is_empty());
+        assert!(tcp_bound.iter().all(|(_, p, _)| *p == tcp_bound[0].1 && *p > 0));
+        let udp_bound = super::bind_addrs_with_retry(&addrs, 0, 16, |ip, port, _req| {
+            let addr = super::host_addr(ip, port).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let fd = super::bind_socket(addr, true).map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?;
+            let s = std::net::UdpSocket::from(fd);
+            let actual = s.local_addr().map_err(|e| (io::Error::new(e.kind(), e.to_string()), e))?.port();
+            Ok(Some((actual, s)))
+        })
+        .unwrap();
+        assert!(!udp_bound.is_empty());
+        assert!(udp_bound.iter().all(|(_, p, _)| *p == udp_bound[0].1 && *p > 0));
     }
 }
